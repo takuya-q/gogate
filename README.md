@@ -1,28 +1,28 @@
 # gogate
 
-Легковесный API Gateway и Reverse Proxy на Go. 
+Lightweight API Gateway and Reverse Proxy written in Go.
 
-Проект написан для практики работы с сетевым стеком и примитивами синхронизации без использования сторонних веб-фреймворков (только стандартная библиотека `net/http`, `yaml.v3` для конфига и `golang.org/x/time/rate` для лимитера).
+Built to practice networking and concurrency primitives without heavy web frameworks — using only the standard library (`net/http`, `net/http/httputil`, `log/slog`), `yaml.v3` for configuration, and `golang.org/x/time/rate` for token-bucket rate limiting.
 
-## Схема работы
+## Architecture
 
 ```text
                   +-------------------+
-                  |   Клиент (HTTP)   |
+                  |   Client (HTTP)   |
                   +---------+---------+
                             |
                             v
                   +-------------------+
-                  |   Rate Limiter    | <--- Token Bucket (по IP)
+                  |   Rate Limiter    | <--- Token Bucket (per IP, TTL cleanup)
                   +---------+---------+
                             |
                             v
                   +-------------------+
-                  |   Reverse Proxy   | <--- Роутинг по префиксу пути
+                  |   Reverse Proxy   | <--- Segment-aware prefix routing & cached proxies
                   +---------+---------+
                             |
              +--------------+--------------+
-             | Балансировка (Round-Robin)  | <--- Фоновый TCP Health Check
+             | Round-Robin Load Balancer   | <--- Context-cancelled TCP Health Checks
              +--------------+--------------+
                             |
             +---------------+---------------+
@@ -33,30 +33,39 @@
   +-------------------+           +-------------------+
 ```
 
-## Что реализовано под капотом
+## Key Features
 
-* **Reverse Proxy (`net/http/httputil`)** — проксирование трафика на группу апстримов в зависимости от префикса URL.
-* **Lock-free балансировка (`sync/atomic`)** — распределение запросов по алгоритму Round-Robin. Выбор следующего инстанса происходит через атомарный инкремент счетчика без блокировки горутин мьютексами.
-* **Активные Health Checks (`net.DialTimeout` + `sync.RWMutex`)** — фоновая горутина раз в 5 секунд проверяет доступность бэкендов по TCP. Если узел падает, он временно исключается из ротации, пока снова не поднимется. Использование `RWMutex` позволяет не блокировать чтение статуса при большом потоке запросов.
-* **Rate Limiting (`sync.Mutex` + Token Bucket)** — защита от спама на уровне middleware. Ограничивает количество запросов с одного IP-адреса (по умолчанию: 2 RPS с допустимым всплеском до 5 запросов). При превышении отдает `429 Too Many Requests`.
-* **Graceful Shutdown** — перехват сигналов `SIGINT` / `SIGTERM`. При остановке сервер перестает принимать новые соединения и ждет до 5 секунд, чтобы корректно завершить текущие запросы.
-* **Структурированное логирование (`log/slog`)** — все события (проксирование, падение нод, блокировки по лимитам) пишутся в `stdout` в формате JSON.
+* **Cached Reverse Proxy (`net/http/httputil`)** — pre-parses upstream URLs and caches `*httputil.ReverseProxy` instances at startup using `Rewrite` (`SetURL` + `SetXForwarded`), returning `502 Bad Gateway` on upstream errors. Routes are sorted by longest path first and matched segment-by-segment (`/api1` matches `/api1` and `/api1/items`, not `/api100`).
+* **Lock-free Round-Robin (`sync/atomic`)** — distributes traffic across healthy backends using an atomic counter without mutex contention on selection.
+* **Active TCP Health Checks (`net.Dialer.DialContext` + `sync.RWMutex`)** — periodically probes upstreams (every 5s by default), removes unreachable nodes from rotation, and exits cleanly via `context.Context` with `defer ticker.Stop()`.
+* **IP Rate Limiting with TTL Eviction (`sync.Mutex` + Token Bucket)** — encapsulates visitor state (default: 2 RPS, burst 5) and evicts inactive IP entries (default TTL: 3m) to prevent unbounded memory growth, returning `429 Too Many Requests` when exceeded.
+* **Graceful Shutdown** — handles `SIGINT` / `SIGTERM` via `signal.NotifyContext`, cancelling background health-check and cleanup goroutines while draining active HTTP connections within 5 seconds.
+* **Structured JSON Logging (`log/slog`)** — logs routing decisions, backend health transitions, upstream failures, and rate-limit events to `stdout`.
 
-## Структура проекта
+## Project Structure
 
 ```text
-├── cmd/gateway/main.go       # Точка входа, инициализация сервера и Graceful Shutdown
+├── cmd/gateway/main.go             # Entrypoint, HTTP server, graceful shutdown
 ├── internal/
-│   ├── balancer/balancer.go  # Round-Robin и фоновые проверки здоровья (Health Checks)
-│   ├── config/config.go      # Парсинг YAML-конфигурации
-│   ├── middleware/           # HTTP-middleware (Rate Limiter)
-│   └── proxy/proxy.go        # Маршрутизация и проксирование запросов
-└── config.yaml               # Конфигурация маршрутов и апстримов
+│   ├── balancer/
+│   │   ├── balancer.go             # Round-Robin and context-aware TCP health checks
+│   │   └── balancer_test.go        # Unit tests (distribution, concurrency, health check)
+│   ├── config/
+│   │   └── config.go               # YAML configuration loader
+│   ├── middleware/
+│   │   ├── ratelimit.go            # Per-IP Token Bucket limiter with TTL cleanup
+│   │   └── ratelimit_test.go       # Unit tests (burst, isolation, eviction, concurrency)
+│   └── proxy/
+│       ├── proxy.go                # Segment-aware routing and cached reverse proxies
+│       └── proxy_test.go           # Unit tests (routing, prefix matching, 502 handling)
+├── config.yaml                     # Routes and upstream configuration
+├── Dockerfile                      # Multi-stage Alpine container build
+└── .dockerignore
 ```
 
-## Конфигурация
+## Configuration
 
-Маршруты и список целевых серверов задаются в файле `config.yaml`:
+Routes and target backends are defined in `config.yaml`:
 
 ```yaml
 listen_addr: ":8080"
@@ -70,37 +79,43 @@ routes:
       - "http://localhost:8083"
 ```
 
-## Как запустить и протестировать локально
+## Running Locally
 
-### 1. Поднимаем тестовые бэкенды
-В разных вкладках терминала запустите пару простых HTTP-серверов (например, через Python):
-
+### 1. Start sample upstream servers
 ```bash
 python3 -m http.server 8081
 python3 -m http.server 8082
 ```
 
-### 2. Запускаем шлюз
-
+### 2. Run the gateway
 ```bash
-go run cmd/gateway/main.go
+go run ./cmd/gateway
 ```
 
-### 3. Проверяем сценарии
+### 3. Verify behavior
 
-**Балансировка нагрузки:**
-Сделайте несколько запросов подряд — в логах шлюза будет видно, как они по очереди уходят на порты `8081` и `8082`:
-
+**Load balancing:**
 ```bash
 curl -I http://localhost:8080/api1
 ```
 
-**Отказоустойчивость (Failover):**
-Остановите один из Python-серверов (`Ctrl+C`). В течение 5 секунд в логах появится предупреждение `"Backend is DOWN"`, и весь трафик без ошибок для клиента пойдет на оставшийся живой сервер.
+**Failover:** stop one upstream server (`Ctrl+C`). Within 5 seconds the gateway logs `"Backend is DOWN"` and routes all requests to the remaining healthy instance.
 
-**Rate Limiter:**
-Отправьте серию быстрых запросов в цикле. После первых 5 запросов шлюз начнет отбивать трафик с кодом `429`:
-
+**Rate limiting:** send a quick burst of requests — after the initial 5, subsequent requests return `429`:
 ```bash
 for i in {1..10}; do curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api1; done
+```
+
+## Running Tests & Linter
+
+```bash
+go test -race -v ./...
+golangci-lint run ./...
+```
+
+## Running with Docker
+
+```bash
+docker build -t gogate .
+docker run --rm -p 8080:8080 -v "$(pwd)/config.yaml:/app/config.yaml:ro" gogate
 ```
