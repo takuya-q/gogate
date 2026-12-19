@@ -54,17 +54,16 @@ func NewGateway(ctx context.Context, cfg *config.Config) (*Gateway, error) {
 }
 
 func newReverseProxy(target *url.URL) *httputil.ReverseProxy {
-	rp := httputil.NewSingleHostReverseProxy(target)
-	defaultDirector := rp.Director
-	rp.Director = func(req *http.Request) {
-		defaultDirector(req)
-		req.Host = target.Host
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.SetXForwarded()
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Error("Upstream proxy error", "path", r.URL.Path, "backend", target.String(), "error", err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		},
 	}
-	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		slog.Error("Upstream proxy error", "path", r.URL.Path, "backend", target.String(), "error", err)
-		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-	}
-	return rp
 }
 
 func matchRoute(reqPath, routePath string) bool {
