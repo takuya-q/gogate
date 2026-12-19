@@ -29,7 +29,8 @@ func main() {
 	defer stop()
 
 	gw := proxy.NewGateway(ctx, cfg)
-	handler := middleware.RateLimit(gw)
+	rl := middleware.NewRateLimiter(ctx, 2, 5, 3*time.Minute)
+	handler := rl.Middleware(gw)
 
 	srv := &http.Server{
 		Addr:         cfg.ListenAddr,
