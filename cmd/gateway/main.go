@@ -28,7 +28,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	gw := proxy.NewGateway(ctx, cfg)
+	gw, err := proxy.NewGateway(ctx, cfg)
+	if err != nil {
+		slog.Error("Failed to initialize gateway", "error", err)
+		stop()
+		os.Exit(1)
+	}
 	rl := middleware.NewRateLimiter(ctx, 2, 5, 3*time.Minute)
 	handler := rl.Middleware(gw)
 
