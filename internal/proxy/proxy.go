@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
@@ -16,10 +17,10 @@ type Gateaway struct {
 	balancers map[string]*balancer.RoundRobin
 }
 
-func NewGateway(cfg *config.Config) *Gateaway {
+func NewGateway(ctx context.Context, cfg *config.Config) *Gateaway {
 	balancers := make(map[string]*balancer.RoundRobin)
 	for _, route := range cfg.Routes {
-		balancers[route.Path] = balancer.NewRoundRobin(route.Backends)
+		balancers[route.Path] = balancer.NewRoundRobin(ctx, route.Backends)
 	}
 	return &Gateaway{
 		config: cfg,
